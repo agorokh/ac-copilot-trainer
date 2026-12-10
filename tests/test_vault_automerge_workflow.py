@@ -22,7 +22,7 @@ import yaml
 REPO_ROOT = Path(__file__).resolve().parents[1]
 WORKFLOW = REPO_ROOT / ".github/workflows/vault-automerge.yml"
 PUBLIC_WORKFLOW = REPO_ROOT / ".github/workflows/vault-automerge-public.yml"
-HUB_ACTION_REF = "b8f9a5339d34a1d7ee1d585b35b00a1f438bee52"  # pragma: allowlist secret
+HUB_ACTION_REF = "7cf1f8a82f6163d1869260325262885ac50d2343"  # pragma: allowlist secret
 # Canonical bound-checkout shape for the public variant (#889). The hub vault-pr-sweep
 # (governance-hub scripts/vault_sweep_discover.py::_bound_local_action) admits a LOCAL hub
 # action only when the IMMEDIATELY preceding checkout pins the same SHA into
