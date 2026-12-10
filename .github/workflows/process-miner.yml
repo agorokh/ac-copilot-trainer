@@ -58,7 +58,7 @@ jobs:
         uses: actions/checkout@v7
         with:
           repository: agorokh/governance-hub
-          ref: b75829ca450bed3b51f9680dfa8846bb5e5a5d00  # pragma: allowlist secret (git SHA, not a secret)
+          ref: 7cf1f8a82f6163d1869260325262885ac50d2343  # pragma: allowlist secret (git SHA, not a secret)
           token: ${{ steps.hub-token.outputs.token }}
           path: .governance-hub
       - name: Run process miner
