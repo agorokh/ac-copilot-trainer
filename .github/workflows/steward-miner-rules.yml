@@ -57,7 +57,7 @@ jobs:
         uses: actions/checkout@v7
         with:
           repository: agorokh/governance-hub
-          ref: a4c5ec77d4a0d504f1ca33bb91852feaebb911de  # pragma: allowlist secret (git SHA, not a secret)
+          ref: a8ba5a235a539572758e8a14d7758146feafe9fc  # pragma: allowlist secret (git SHA, not a secret)
           token: ${{ steps.app-token.outputs.token }}
           path: .governance-hub
       - name: Adjudicate the miner-rules PR
