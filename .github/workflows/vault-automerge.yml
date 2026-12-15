@@ -66,11 +66,11 @@ jobs:
         uses: actions/checkout@v7
         with:
           repository: agorokh/governance-hub
-          ref: a8ba5a235a539572758e8a14d7758146feafe9fc  # pragma: allowlist secret (git SHA, not a secret)
+          ref: d94ee0dcf21b4b3a6c4ec3e1cbdf3042c71ca6c4  # pragma: allowlist secret (git SHA, not a secret)
           token: ${{ steps.app-token.outputs.token }}
-          path: .scratch/governance-hub-a8ba5a235a539572758e8a14d7758146feafe9fc
+          path: .scratch/governance-hub-d94ee0dcf21b4b3a6c4ec3e1cbdf3042c71ca6c4
           persist-credentials: false
-      - uses: ./.scratch/governance-hub-a8ba5a235a539572758e8a14d7758146feafe9fc/.github/actions/vault-automerge
+      - uses: ./.scratch/governance-hub-d94ee0dcf21b4b3a6c4ec3e1cbdf3042c71ca6c4/.github/actions/vault-automerge
         with:
           github-token: ${{ github.token }}
           pr-number: ${{ github.event.pull_request.number }}
