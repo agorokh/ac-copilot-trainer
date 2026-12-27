@@ -98,6 +98,21 @@ def test_rates_and_projection_arithmetic():
     assert effect.project_session(rates, track_time_fraction=0.75)["laps"] == 45
 
 
+def test_laps_replayed_with_rollback_samples_left_out_are_reported():
+    journals = [_journal(f"s{i}") for i in range(3)]
+    laps = [e for e in journals[0] if e["event"] == "lap"]
+    laps[2].update(trace_basis="as_driven", rollback_samples_omitted=40)
+    laps[3].update(trace_basis="as_driven", rollback_samples_omitted=2)
+    laps[4].update(trace_basis="monotonic", rollback_samples_omitted=0)
+    report = effect.feasibility_report(journals, sims=5, perms=19, seed=1)
+    pooled = report["armed_approaches"]["pooled"]
+    assert (pooled["laps_as_driven"], pooled["rollback_samples_omitted"]) == (2, 42)
+    # Journals written before these fields existed still load, and count as none.
+    assert [r["laps_as_driven"] for r in report["armed_approaches"]["sessions"]] == [2, 0, 0]
+    text = effect.render_markdown(report)
+    assert "with a stop, spin or rollback: 2 (42 rollback samples left out)" in text
+
+
 def test_uncommitted_and_unmeasured_approaches_are_armed_but_not_usable():
     events = _journal("s0", committed=False)
     session = effect.load_session(events)

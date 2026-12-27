@@ -39,7 +39,7 @@ from typing import Any
 
 from tools.ai_sidecar.coaching_runtime import CoachRuntime, build_coach_runtime
 from tools.ai_sidecar.coaching_trial import ExposureJournal, TrialRecorder
-from tools.ai_sidecar.lap_dynamics import lap_trace_from_archive
+from tools.ai_sidecar.lap_dynamics import LapTrace, lap_trace_from_archive
 from tools.ai_sidecar.voice.shadow_replay import measured_frames
 from tools.lap_qualification import (
     archive_combo,
@@ -177,6 +177,19 @@ def _driven_frames(
     return frames, None, "monotonic" if rising and not omitted else "as_driven", omitted
 
 
+def _calibration_trace(
+    archive: dict[str, Any], frames: list[dict[str, float]], basis: str | None
+) -> LapTrace:
+    """The trace the brake calibration learns from: the archive's own, or on an ``as_driven``
+    lap the replayed samples, so braking while rolling back cannot move a later cue.
+    """
+    if basis == "as_driven":
+        fields = [name for name in archive["trace"]["fields"] if name in frames[0]]
+        samples = [[frame[name] for name in fields] for frame in frames]
+        archive = {**archive, "trace": {**archive["trace"], "fields": fields, "samples": samples}}
+    return lap_trace_from_archive(archive)
+
+
 def _build_runtime(reference: LapSource, combo: tuple[str, str, str | None]) -> CoachRuntime | None:
     return build_coach_runtime(
         reference.record,
@@ -251,7 +264,7 @@ def _drive(
         if qualify_archive(lap.record, use="human_progression").allowed:
             track = lap.record.get("track") if isinstance(lap.record.get("track"), dict) else {}
             runtime.calibrate_from_driver_lap(
-                lap_trace_from_archive(lap.record),
+                _calibration_trace(lap.record, frames, basis),
                 track_id=track.get("id") if isinstance(track.get("id"), str) else None,
                 track_layout=track.get("layout") if isinstance(track.get("layout"), str) else None,
             )

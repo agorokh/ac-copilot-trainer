@@ -10,8 +10,9 @@ from pathlib import Path
 import pytest
 
 from tools.ai_sidecar import coaching_trial_replay as replay
-from tools.ai_sidecar.coaching_runtime import _crossed, build_coach_runtime
+from tools.ai_sidecar.coaching_runtime import CoachRuntime, _crossed, build_coach_runtime
 from tools.ai_sidecar.coaching_trial import assemble_approaches, read_journal
+from tools.ai_sidecar.lap_dynamics import lap_trace_from_archive
 from tools.ai_sidecar.voice.shadow_replay import measured_frames
 from tools.coaching_lake.coaching_effect import feasibility_report
 from tools.lap_qualification import ATTRIBUTIONS_ENV, USES, build_qualification
@@ -259,6 +260,45 @@ def test_a_rollback_never_commits_a_cue_away_from_its_corner(laps_dir):
 
     expected = commits(clean_sessions[0])
     assert expected and commits(sessions[0]) == expected
+
+
+def test_a_stop_in_the_last_samples_counts_towards_the_lap_time():
+    record = json.loads(REF_PATH.read_text(encoding="utf-8"))
+    fields = record["trace"]["fields"]
+    spline_i, speed_i, time_i = (fields.index(name) for name in ("spline", "speed", "eMs"))
+    rows = [row for row in record["trace"]["samples"] if row[spline_i] < 0.995]
+    for _ in range(6):  # three seconds at a standstill just before the line
+        held = list(rows[-1])
+        held[speed_i], held[time_i] = 0.0, held[time_i] + 500.0
+        rows.append(held)
+    record["trace"]["samples"] = rows
+    record["lap"]["lap_ms"] = rows[-1][time_i] - rows[0][time_i]
+    frames, reason, basis, omitted = replay._driven_frames(record)
+    assert (len(frames), reason, basis, omitted) == (len(rows), None, "as_driven", 0)
+
+
+def test_rollback_samples_do_not_reach_brake_calibration(laps_dir, monkeypatch):
+    path = laps_dir / "lap_session-0-lap-3.json"
+    rolled = _with_rollback(json.loads(path.read_text()))
+    path.write_text(json.dumps(rolled))
+    sessions, eligible, _ = replay.discover_sessions([laps_dir])
+    learned = []
+    stock = CoachRuntime.calibrate_from_driver_lap
+
+    def spy(self, lap, **kwargs):
+        learned.append(lap)
+        return stock(self, lap, **kwargs)
+
+    monkeypatch.setattr(CoachRuntime, "calibrate_from_driver_lap", spy)
+    reference = replay.choose_reference(sessions[0], eligible)
+    replay.replay_session(sessions[0], reference, journal_path=None)
+    assert len(learned) == 12  # six laps, once per arm of the identity check
+    raw = lap_trace_from_archive(rolled)
+    assert list(raw.spline) != sorted(raw.spline)
+    position = list(learned[2].spline)
+    assert position == sorted(position) and len(position) < len(raw.spline)
+    # A clean lap is still calibrated from its archive, exactly as the live server does it.
+    assert learned[0] == lap_trace_from_archive(sessions[0].laps[0].record)
 
 
 def test_a_managed_lap_with_a_stop_stays_ineligible_and_is_named(tmp_path, monkeypatch):

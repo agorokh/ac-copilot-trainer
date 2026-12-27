@@ -124,8 +124,8 @@ def measured_frames(
     Returns ``(frames, reason, trimmed, rolled_back)``. By default track position must rise on
     every sample. ``allow_rollback`` also admits a lap in which the car stopped, spun or rolled
     back: samples behind the furthest point already reached are left out and counted in
-    ``rolled_back``, and coverage and duration are judged on forward progress. A step back
-    larger than ``MAX_BACKWARD_STEP`` still rejects the lap.
+    ``rolled_back``. Coverage is judged on forward progress and duration on the whole recording.
+    A step back larger than ``MAX_BACKWARD_STEP`` still rejects the lap.
     """
     trace = archive.get("trace")
     if not isinstance(trace, dict):
@@ -177,9 +177,11 @@ def measured_frames(
         progress = [
             f for i, f in enumerate(reached) if i == 0 or f["spline"] > reached[i - 1]["spline"]
         ]
+    # A stop in the last samples makes no progress but is still part of the lap's duration.
+    clock = [f["eMs"] for f in progress[:-1]] + [frames[-1]["eMs"]]
     reason = completed_trace_reason(
         [f["spline"] for f in progress],
-        [f["eMs"] for f in progress],
+        clock,
         [f["speed"] for f in progress],
         lap_ms,
     )
