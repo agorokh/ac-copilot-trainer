@@ -24,6 +24,8 @@ from tools.ai_sidecar.lap_dynamics import LapTrace, segment_corners
 #: sat inside merged windows and got no mark). A lighter touch than this is a lift/drag on the way
 #: to an apex, not a coachable brake mark.
 _ZONE_MIN_PEAK_BRAKE = 0.35
+#: pedal fraction above which a sample belongs to a brake application.
+BRAKE_ONSET_THRESHOLD = 0.05
 
 
 @dataclass
@@ -73,7 +75,7 @@ def sustained_brake_onsets(
     lo: float,
     hi: float,
     *,
-    thresh: float = 0.05,
+    thresh: float = BRAKE_ONSET_THRESHOLD,
     min_run: int = 3,
     min_peak: float = _ZONE_MIN_PEAK_BRAKE,
 ) -> list[float]:

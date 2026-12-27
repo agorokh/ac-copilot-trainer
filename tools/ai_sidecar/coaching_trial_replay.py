@@ -9,9 +9,18 @@ after each completed lap (rolling-best fold; brake calibration only when the lap
 
     python -m tools.ai_sidecar.coaching_trial_replay --laps-dir <journal/laps> --out <new dir>
 
-The lap-archive to frame conversion is :func:`shadow_replay._frames`, the existing validated
-replay boundary. ``tools/ac_harness/trace_replay.py`` drives the Lua modules under ``lupa`` and
-has no ``CoachRuntime`` path, so it is not reused here.
+The lap-archive to frame conversion is :func:`shadow_replay.measured_frames`, the existing
+validated replay boundary, with ``allow_rollback`` so a lap with a stop or a spin is replayed.
+While the car is behind its furthest point, track position is held there and every other value
+is fed as measured: ``CoachRuntime`` reads any backward step as a start/finish wrap and would
+count nearly every corner as reached. The live coach does receive the falling position, so on
+such laps the replay is not an exact copy of the live stream; each lap note carries the number
+of samples held (``rollback_samples_held``). ``tools/ac_harness/trace_replay.py`` drives the Lua
+modules under ``lupa`` and has no ``CoachRuntime`` path, so it is not reused here.
+
+Which laps are eligible is the shared ``analysis`` qualification, not this module's choice. It
+refuses an archive with a qualification record whose track position ever falls, so such a lap
+is listed as rejected (``analysis: nonmonotonic_trace``) even though it could be replayed.
 
 Every session is replayed twice: once with the stock ledger and once with the recording ledger.
 The two advisory streams are serialized and compared byte for byte; a difference is an error.
@@ -30,8 +39,9 @@ from typing import Any
 
 from tools.ai_sidecar.coaching_runtime import CoachRuntime, build_coach_runtime
 from tools.ai_sidecar.coaching_trial import ExposureJournal, TrialRecorder
-from tools.ai_sidecar.lap_dynamics import lap_trace_from_archive
-from tools.ai_sidecar.voice.shadow_replay import _frames
+from tools.ai_sidecar.lap_dynamics import LapTrace, lap_trace_from_archive
+from tools.ai_sidecar.track_reference import BRAKE_ONSET_THRESHOLD
+from tools.ai_sidecar.voice.shadow_replay import measured_frames
 from tools.lap_qualification import (
     archive_combo,
     archive_identity,
@@ -153,6 +163,50 @@ def discover_sessions(
     return sessions, eligible, rejected
 
 
+def _driven_frames(
+    archive: dict[str, Any],
+) -> tuple[list[dict[str, float]], str | None, str | None, list[bool]]:
+    """``(frames, skip_reason, basis, rolled_back)`` for one lap; ``rolled_back`` flags frames.
+
+    Dropping laps with a stop or a spin would leave only clean driving in the pass-to-pass
+    variation, so they are replayed too and marked ``as_driven``.
+    """
+    frames, reason, _, rolled_back = measured_frames(archive, allow_rollback=True)
+    if reason is not None:
+        return [], reason, None, []
+    rising = all(a["spline"] < b["spline"] for a, b in zip(frames, frames[1:], strict=False))
+    return frames, None, "monotonic" if rising else "as_driven", rolled_back
+
+
+def _calibration_trace(
+    archive: dict[str, Any],
+    frames: list[dict[str, float]],
+    basis: str | None,
+    rolled_back: Sequence[bool],
+) -> LapTrace:
+    """The trace the brake calibration learns from: the archive's own, or on an ``as_driven``
+    lap the replayed samples. A brake application that began while the car was rolling back is
+    blanked until the pedal is released: it says nothing about where the driver brakes for a
+    corner. Every other sample stays, so separate applications are never joined.
+    """
+    if basis == "as_driven":
+        trace = archive["trace"]
+        fields = [name for name in trace["fields"] if name in frames[0]]
+        brake = fields.index("brake")
+        samples: list[list[float]] = []
+        was_pressed = blank = False
+        for frame, rolling_back in zip(frames, rolled_back, strict=True):
+            pressed = frame["brake"] > BRAKE_ONSET_THRESHOLD
+            blank = pressed and (blank or (rolling_back and not was_pressed))
+            was_pressed = pressed
+            sample = [frame[name] for name in fields]
+            if blank:
+                sample[brake] = 0.0
+            samples.append(sample)
+        archive = {**archive, "trace": {**trace, "fields": fields, "samples": samples}}
+    return lap_trace_from_archive(archive)
+
+
 def _build_runtime(reference: LapSource, combo: tuple[str, str, str | None]) -> CoachRuntime | None:
     return build_coach_runtime(
         reference.record,
@@ -192,7 +246,7 @@ def _drive(
     laps: list[dict[str, Any]] = []
     clock_ms = 0.0
     for ordinal, lap in enumerate(session.laps, start=1):
-        frames, reason, _ = _frames(lap.record)
+        frames, reason, basis, rolled_back = _driven_frames(lap.record)
         note = {
             "lap": ordinal,
             "lap_n": lap.lap_n,
@@ -202,6 +256,8 @@ def _drive(
             "authority": lap.authority,
             "replayed": reason is None,
             "skip_reason": reason,
+            "trace_basis": basis,
+            "rollback_samples_held": sum(rolled_back),
         }
         laps.append(note)
         if reason is not None:
@@ -225,7 +281,7 @@ def _drive(
         if qualify_archive(lap.record, use="human_progression").allowed:
             track = lap.record.get("track") if isinstance(lap.record.get("track"), dict) else {}
             runtime.calibrate_from_driver_lap(
-                lap_trace_from_archive(lap.record),
+                _calibration_trace(lap.record, frames, basis, rolled_back),
                 track_id=track.get("id") if isinstance(track.get("id"), str) else None,
                 track_layout=track.get("layout") if isinstance(track.get("layout"), str) else None,
             )
