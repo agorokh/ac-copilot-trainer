@@ -128,6 +128,110 @@ def test_session_without_another_sessions_reference_is_reported(laps_dir, tmp_pa
     assert manifest["sessions_without_reference"] == ["session-0"]
 
 
+def _with_rollback(record: dict, *, step: float = 0.0004, count: int = 6) -> dict:
+    """Mid-lap, the car stops for ``count`` samples and then rolls back by ``step`` per sample."""
+    record = copy.deepcopy(record)
+    fields, rows = record["trace"]["fields"], record["trace"]["samples"]
+    spline_i, speed_i = fields.index("spline"), fields.index("speed")
+    start = next(i for i, row in enumerate(rows) if row[spline_i] > 0.5)
+    held = rows[start][spline_i]
+    for offset in range(1, count + 1):
+        rows[start + offset][spline_i] = held
+        rows[start + offset][speed_i] = 0.0
+        rows[start + count + offset][spline_i] = held - step * offset
+        rows[start + count + offset][speed_i] = 4.0
+    return record
+
+
+def test_a_lap_with_a_stop_and_a_rollback_is_replayed_as_driven():
+    base = json.loads(REF_PATH.read_text(encoding="utf-8"))
+    clean, reason, basis = replay._driven_frames(base)
+    assert clean and reason is None and basis == "monotonic"
+
+    stopped = _with_rollback(base)
+    assert replay._frames(stopped)[1] == "nonmonotonic_trace"  # the strict rule still rejects
+    frames, reason, basis = replay._driven_frames(stopped)
+    assert reason is None and basis == "as_driven"
+    # The measured samples are fed unaltered: nothing smoothed, dropped or re-timed.
+    fields, rows = stopped["trace"]["fields"], stopped["trace"]["samples"]
+    for name in ("spline", "speed", "eMs", "brake"):
+        index = fields.index(name)
+        assert [f[name] for f in frames] == [row[index] for row in rows[: len(frames)]]
+    assert len(rows) - len(frames) <= 1
+
+
+@pytest.mark.parametrize(
+    ("change", "expected"),
+    [
+        ("reset", "backward_position_jump"),
+        ("invalid", "lap_validity_or_completion_unproved"),
+        ("late_start", "incomplete_lap_coverage"),
+        ("late_start_past_finish", "incomplete_lap_coverage"),
+        ("early_end", "incomplete_lap_coverage"),
+        ("duration", "elapsed_lap_duration_mismatch"),
+        ("time_gap", "trace_time_gap"),
+        ("brake", "control_value_out_of_range"),
+        ("speed", "trace_value_out_of_range"),
+        ("clock", "nonmonotonic_elapsed_time"),
+    ],
+)
+def test_as_driven_replay_keeps_every_other_check(change, expected):
+    record = _with_rollback(json.loads(REF_PATH.read_text(encoding="utf-8")))
+    fields, rows = record["trace"]["fields"], record["trace"]["samples"]
+    column = {name: fields.index(name) for name in ("spline", "eMs", "speed", "brake")}
+    middle = len(rows) // 3
+    if change == "reset":
+        record = _with_rollback(record, step=0.05, count=3)
+    elif change == "invalid":
+        record["lap"]["is_valid"] = False
+    elif change == "late_start":
+        record["trace"]["samples"] = [r for r in rows if r[column["spline"]] > 0.05]
+    elif change == "late_start_past_finish":
+        # An out-lap: recording begins after the line and its last sample is the next lap's.
+        kept = [r for r in rows if r[column["spline"]] > 0.05]
+        after = list(kept[-1])
+        after[column["spline"]] = 0.0005
+        after[column["eMs"]] += 50.0
+        record["trace"]["samples"] = [*kept, after]
+    elif change == "early_end":
+        record["trace"]["samples"] = [r for r in rows if r[column["spline"]] < 0.9]
+    elif change == "duration":
+        record["lap"]["lap_ms"] *= 1.2
+    elif change == "time_gap":
+        # A hole in the recording while total duration still agrees.
+        cut = next(i for i in range(middle, len(rows)) if _gap(rows, column, middle, i) > 1000)
+        del rows[middle + 1 : cut]
+    elif change == "brake":
+        rows[middle][column["brake"]] = 1.5
+    elif change == "speed":
+        stop = next(i for i, r in enumerate(rows) if r[column["speed"]] == 0.0)
+        rows[stop][column["speed"]] = -3.0
+    elif change == "clock":
+        rows[middle][column["eMs"]] = rows[middle - 1][column["eMs"]]
+    frames, reason, basis = replay._driven_frames(record)
+    assert (frames, reason, basis) == ([], expected, None)
+
+
+def _gap(rows, column, start, end) -> float:
+    return rows[end][column["eMs"]] - rows[start][column["eMs"]]
+
+
+def test_a_session_of_laps_with_stops_is_journaled_not_skipped(laps_dir, tmp_path):
+    for path in laps_dir.glob("lap_session-*.json"):
+        path.write_text(json.dumps(_with_rollback(json.loads(path.read_text()))))
+    out = tmp_path / "out"
+    assert replay.main(["--laps-dir", str(laps_dir), "--out", str(out)]) == 0
+    manifest = json.loads((out / "manifest.json").read_text())
+    assert len(manifest["sessions"]) == 3
+    for summary in manifest["sessions"]:
+        assert summary["default_output_identical"] is True
+        assert [(n["replayed"], n["trace_basis"]) for n in summary["laps"]] == [
+            (True, "as_driven")
+        ] * 6
+        approaches = assemble_approaches(read_journal(out / summary["journal"]))
+        assert any(a["emitted"] for a in approaches)
+
+
 def test_a_journal_that_changes_coaching_is_an_error(laps_dir, monkeypatch):
     sessions, eligible, _ = replay.discover_sessions([laps_dir])
     reference = replay.choose_reference(sessions[0], eligible)

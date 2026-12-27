@@ -10,8 +10,9 @@ after each completed lap (rolling-best fold; brake calibration only when the lap
     python -m tools.ai_sidecar.coaching_trial_replay --laps-dir <journal/laps> --out <new dir>
 
 The lap-archive to frame conversion is :func:`shadow_replay._frames`, the existing validated
-replay boundary. ``tools/ac_harness/trace_replay.py`` drives the Lua modules under ``lupa`` and
-has no ``CoachRuntime`` path, so it is not reused here.
+replay boundary, extended by :func:`_driven_frames` to laps with a stop or a spin.
+``tools/ac_harness/trace_replay.py`` drives the Lua modules under ``lupa`` and has no
+``CoachRuntime`` path, so it is not reused here.
 
 Every session is replayed twice: once with the stock ledger and once with the recording ledger.
 The two advisory streams are serialized and compared byte for byte; a difference is an error.
@@ -31,16 +32,19 @@ from typing import Any
 from tools.ai_sidecar.coaching_runtime import CoachRuntime, build_coach_runtime
 from tools.ai_sidecar.coaching_trial import ExposureJournal, TrialRecorder
 from tools.ai_sidecar.lap_dynamics import lap_trace_from_archive
-from tools.ai_sidecar.voice.shadow_replay import _frames
+from tools.ai_sidecar.voice.shadow_replay import _GRIP_ALIASES, _frames
 from tools.lap_qualification import (
     archive_combo,
     archive_identity,
     duplicate_identity_reasons,
     qualify_archive,
 )
+from tools.lap_trace_validity import completed_trace_reason
 
 MANIFEST_SCHEMA = "coaching_trial_replay_v1"
 DEFAULT_MIN_LAPS = 5
+# Largest drop in track position between two samples that a car can roll or spin through.
+MAX_BACKWARD_STEP = 0.01
 
 
 class ReplayError(RuntimeError):
@@ -153,6 +157,66 @@ def discover_sessions(
     return sessions, eligible, rejected
 
 
+def _driven_frames(
+    archive: dict[str, Any],
+) -> tuple[list[dict[str, float]], str | None, str | None]:
+    """Frames the live coach would have seen for this lap: ``(frames, skip_reason, basis)``.
+
+    ``shadow_replay._frames`` requires track position to rise on every sample, so it drops any
+    lap in which the driver stopped, spun or rolled back. The live coach receives those frames,
+    and dropping the laps would leave only clean driving in the pass-to-pass variation. When
+    that is the *only* objection, the measured samples are replayed unaltered (``as_driven``).
+    Every other check still applies: coverage and duration are judged on the samples that made
+    forward progress, with the shared tolerances, and a jump back larger than
+    ``MAX_BACKWARD_STEP`` (a reset, not a car rolling) rejects the lap.
+    """
+    frames, reason, _ = _frames(archive)
+    if reason is None:
+        return frames, None, "monotonic"
+    if reason != "nonmonotonic_trace":
+        return [], reason, None
+    # _frames reached the track-position check, so channels, finiteness and strictly rising
+    # time are already proved. Lap validity is checked after it, so it is checked here.
+    trace, lap = archive["trace"], archive.get("lap")
+    if (
+        not isinstance(lap, dict)
+        or lap.get("is_valid") is not True
+        or lap.get("complete") is False
+        or lap.get("partial")
+    ):
+        return [], "lap_validity_or_completion_unproved", None
+    frames = [dict(zip(trace["fields"], row, strict=True)) for row in trace["samples"]]
+    while len(frames) > 1 and frames[-1]["spline"] <= 0.01:
+        frames.pop()  # samples after the finish line belong to the next lap
+    if any(
+        a["spline"] - b["spline"] > MAX_BACKWARD_STEP
+        for a, b in zip(frames, frames[1:], strict=False)
+    ):
+        return [], "backward_position_jump", None
+    progress: list[dict[str, float]] = []
+    for frame in frames:
+        if not progress or frame["spline"] > progress[-1]["spline"]:
+            progress.append(frame)
+    reason = completed_trace_reason(
+        [f["spline"] for f in progress],
+        [f["eMs"] for f in progress],
+        [f["speed"] for f in progress],
+        lap.get("lap_ms"),
+    )
+    if reason:
+        return [], reason, None
+    if any(b["eMs"] - a["eMs"] > 1000 for a, b in zip(frames, frames[1:], strict=False)):
+        return [], "trace_time_gap", None
+    if any(f["spline"] < 0 or f["speed"] < 0 for f in frames):
+        return [], "trace_value_out_of_range", None
+    if any(not 0 <= f[k] <= 1 for f in frames for k in ("brake", "throttle")):
+        return [], "control_value_out_of_range", None
+    for frame in frames:
+        for alias in _GRIP_ALIASES:
+            frame.pop(alias, None)
+    return frames, None, "as_driven"
+
+
 def _build_runtime(reference: LapSource, combo: tuple[str, str, str | None]) -> CoachRuntime | None:
     return build_coach_runtime(
         reference.record,
@@ -192,7 +256,7 @@ def _drive(
     laps: list[dict[str, Any]] = []
     clock_ms = 0.0
     for ordinal, lap in enumerate(session.laps, start=1):
-        frames, reason, _ = _frames(lap.record)
+        frames, reason, basis = _driven_frames(lap.record)
         note = {
             "lap": ordinal,
             "lap_n": lap.lap_n,
@@ -202,6 +266,7 @@ def _drive(
             "authority": lap.authority,
             "replayed": reason is None,
             "skip_reason": reason,
+            "trace_basis": basis,
         }
         laps.append(note)
         if reason is not None:
