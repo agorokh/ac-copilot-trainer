@@ -40,6 +40,7 @@ from typing import Any
 from tools.ai_sidecar.coaching_runtime import CoachRuntime, build_coach_runtime
 from tools.ai_sidecar.coaching_trial import ExposureJournal, TrialRecorder
 from tools.ai_sidecar.lap_dynamics import LapTrace, lap_trace_from_archive
+from tools.ai_sidecar.track_reference import BRAKE_ONSET_THRESHOLD
 from tools.ai_sidecar.voice.shadow_replay import measured_frames
 from tools.lap_qualification import (
     archive_combo,
@@ -50,7 +51,6 @@ from tools.lap_qualification import (
 
 MANIFEST_SCHEMA = "coaching_trial_replay_v1"
 DEFAULT_MIN_LAPS = 5
-_BRAKE_PRESSED = 0.05  # the pedal threshold sustained_brake_onsets starts a brake zone at
 
 
 class ReplayError(RuntimeError):
@@ -165,21 +165,24 @@ def discover_sessions(
 
 def _driven_frames(
     archive: dict[str, Any],
-) -> tuple[list[dict[str, float]], str | None, str | None, int]:
-    """``(frames, skip_reason, basis, rollback_samples_held)`` for one lap.
+) -> tuple[list[dict[str, float]], str | None, str | None, list[bool]]:
+    """``(frames, skip_reason, basis, rolled_back)`` for one lap; ``rolled_back`` flags frames.
 
     Dropping laps with a stop or a spin would leave only clean driving in the pass-to-pass
     variation, so they are replayed too and marked ``as_driven``.
     """
-    frames, reason, _, held = measured_frames(archive, allow_rollback=True)
+    frames, reason, _, rolled_back = measured_frames(archive, allow_rollback=True)
     if reason is not None:
-        return [], reason, None, 0
+        return [], reason, None, []
     rising = all(a["spline"] < b["spline"] for a, b in zip(frames, frames[1:], strict=False))
-    return frames, None, "monotonic" if rising else "as_driven", held
+    return frames, None, "monotonic" if rising else "as_driven", rolled_back
 
 
 def _calibration_trace(
-    archive: dict[str, Any], frames: list[dict[str, float]], basis: str | None
+    archive: dict[str, Any],
+    frames: list[dict[str, float]],
+    basis: str | None,
+    rolled_back: Sequence[bool],
 ) -> LapTrace:
     """The trace the brake calibration learns from: the archive's own, or on an ``as_driven``
     lap the replayed samples. A brake application that began while the car was rolling back is
@@ -189,14 +192,11 @@ def _calibration_trace(
     if basis == "as_driven":
         trace = archive["trace"]
         fields = [name for name in trace["fields"] if name in frames[0]]
-        position, brake = trace["fields"].index("spline"), fields.index("brake")
+        brake = fields.index("brake")
         samples: list[list[float]] = []
         was_pressed = blank = False
-        # ``frames`` is a prefix of the archive's samples; only those behind the furthest point
-        # differ from it in position.
-        for row, frame in zip(trace["samples"], frames, strict=False):
-            pressed = frame["brake"] > _BRAKE_PRESSED
-            rolling_back = row[position] < frame["spline"]
+        for frame, rolling_back in zip(frames, rolled_back, strict=True):
+            pressed = frame["brake"] > BRAKE_ONSET_THRESHOLD
             blank = pressed and (blank or (rolling_back and not was_pressed))
             was_pressed = pressed
             sample = [frame[name] for name in fields]
@@ -246,7 +246,7 @@ def _drive(
     laps: list[dict[str, Any]] = []
     clock_ms = 0.0
     for ordinal, lap in enumerate(session.laps, start=1):
-        frames, reason, basis, held = _driven_frames(lap.record)
+        frames, reason, basis, rolled_back = _driven_frames(lap.record)
         note = {
             "lap": ordinal,
             "lap_n": lap.lap_n,
@@ -257,7 +257,7 @@ def _drive(
             "replayed": reason is None,
             "skip_reason": reason,
             "trace_basis": basis,
-            "rollback_samples_held": held,
+            "rollback_samples_held": sum(rolled_back),
         }
         laps.append(note)
         if reason is not None:
@@ -281,7 +281,7 @@ def _drive(
         if qualify_archive(lap.record, use="human_progression").allowed:
             track = lap.record.get("track") if isinstance(lap.record.get("track"), dict) else {}
             runtime.calibrate_from_driver_lap(
-                _calibration_trace(lap.record, frames, basis),
+                _calibration_trace(lap.record, frames, basis, rolled_back),
                 track_id=track.get("id") if isinstance(track.get("id"), str) else None,
                 track_layout=track.get("layout") if isinstance(track.get("layout"), str) else None,
             )

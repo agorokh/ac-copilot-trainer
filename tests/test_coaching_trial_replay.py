@@ -150,13 +150,13 @@ def _with_rollback(record: dict, *, step: float = 0.0004, count: int = 6) -> dic
 def test_a_lap_with_a_stop_and_a_rollback_is_replayed_as_driven():
     base = json.loads(REF_PATH.read_text(encoding="utf-8"))
     clean, reason, basis, held = replay._driven_frames(base)
-    assert clean and (reason, basis, held) == (None, "monotonic", 0)
+    assert clean and (reason, basis, any(held)) == (None, "monotonic", False)
     assert clean == measured_frames(base)[0]  # a clean lap is untouched by the option
 
     stopped = _with_rollback(base)
     assert measured_frames(stopped)[1] == "nonmonotonic_trace"  # the strict rule still rejects
     frames, reason, basis, held = replay._driven_frames(stopped)
-    assert reason is None and basis == "as_driven" and held >= 6
+    assert reason is None and basis == "as_driven" and sum(held) >= 6
     fields, rows = stopped["trace"]["fields"], stopped["trace"]["samples"][: len(frames)]
     assert len(stopped["trace"]["samples"]) - len(frames) <= 1
     # Track position is held at the furthest point reached; everything else is as measured, so
@@ -215,7 +215,7 @@ def test_as_driven_replay_keeps_every_other_check(change, expected):
         rows[stop][column["speed"]] = -3.0
     elif change == "clock":
         rows[middle][column["eMs"]] = rows[middle - 1][column["eMs"]]
-    assert replay._driven_frames(record) == ([], expected, None, 0)
+    assert replay._driven_frames(record) == ([], expected, None, [])
 
 
 def _gap(rows, column, start, end) -> float:
@@ -229,14 +229,19 @@ def test_a_session_of_laps_with_stops_is_journaled_not_skipped(laps_dir, tmp_pat
     assert replay.main(["--laps-dir", str(laps_dir), "--out", str(out)]) == 0
     manifest = json.loads((out / "manifest.json").read_text())
     assert len(manifest["sessions"]) == 3
+    journals, held = [], 0
     for summary in manifest["sessions"]:
         assert summary["default_output_identical"] is True
-        assert [(n["replayed"], n["trace_basis"]) for n in summary["laps"]] == [
-            (True, "as_driven")
-        ] * 6
-        assert all(n["rollback_samples_held"] >= 6 for n in summary["laps"])
-        approaches = assemble_approaches(read_journal(out / summary["journal"]))
-        assert any(a["emitted"] for a in approaches)
+        events = read_journal(out / summary["journal"])
+        for notes in (summary["laps"], [e for e in events if e["event"] == "lap"]):
+            assert [(n["replayed"], n["trace_basis"]) for n in notes] == [(True, "as_driven")] * 6
+            assert all(n["rollback_samples_held"] >= 6 for n in notes)
+        held += sum(n["rollback_samples_held"] for n in summary["laps"])
+        assert any(a["emitted"] for a in assemble_approaches(events))
+        journals.append(events)
+    # The report reads the same fields from the journals the replay wrote.
+    pooled = feasibility_report(journals, sims=5, perms=19, seed=1)["armed_approaches"]["pooled"]
+    assert (pooled["laps_as_driven"], pooled["rollback_samples_held"]) == (18, held)
 
 
 def test_a_rollback_never_commits_a_cue_away_from_its_corner(laps_dir):
@@ -274,7 +279,7 @@ def test_a_stop_in_the_last_samples_counts_towards_the_lap_time():
     record["trace"]["samples"] = rows
     record["lap"]["lap_ms"] = rows[-1][time_i] - rows[0][time_i]
     frames, reason, basis, held = replay._driven_frames(record)
-    assert (len(frames), reason, basis, held) == (len(rows), None, "as_driven", 0)
+    assert (len(frames), reason, basis, sum(held)) == (len(rows), None, "as_driven", 0)
 
 
 def test_rollback_samples_do_not_reach_brake_calibration(laps_dir, monkeypatch):
@@ -319,8 +324,8 @@ def test_calibration_neither_joins_nor_learns_brake_applications_from_a_rollback
     assert rows[start + 13][spline_i] > rows[start][spline_i]  # driving on again
     for offset in range(-30, 31):
         rows[start + offset][brake_i] = 1.0 if pressed(offset) else 0.0
-    frames, _, basis, _ = replay._driven_frames(record)
-    trace = replay._calibration_trace(record, frames, basis)
+    frames, _, basis, held = replay._driven_frames(record)
+    trace = replay._calibration_trace(record, frames, basis, held)
     window = (rows[start - 30][spline_i], rows[start + 30][spline_i])
     assert len(sustained_brake_onsets(trace, *window)) == onsets
 
