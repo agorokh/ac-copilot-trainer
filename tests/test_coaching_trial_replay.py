@@ -10,9 +10,11 @@ from pathlib import Path
 import pytest
 
 from tools.ai_sidecar import coaching_trial_replay as replay
-from tools.ai_sidecar.coaching_runtime import build_coach_runtime
+from tools.ai_sidecar.coaching_runtime import _crossed, build_coach_runtime
 from tools.ai_sidecar.coaching_trial import assemble_approaches, read_journal
+from tools.ai_sidecar.voice.shadow_replay import measured_frames
 from tools.coaching_lake.coaching_effect import feasibility_report
+from tools.lap_qualification import ATTRIBUTIONS_ENV, USES, build_qualification
 
 REF_PATH = Path(__file__).resolve().parent / "fixtures" / "magione_gt3r_reference.json"
 pytestmark = pytest.mark.skipif(not REF_PATH.exists(), reason="reference trace fixture missing")
@@ -145,19 +147,23 @@ def _with_rollback(record: dict, *, step: float = 0.0004, count: int = 6) -> dic
 
 def test_a_lap_with_a_stop_and_a_rollback_is_replayed_as_driven():
     base = json.loads(REF_PATH.read_text(encoding="utf-8"))
-    clean, reason, basis = replay._driven_frames(base)
-    assert clean and reason is None and basis == "monotonic"
+    clean, reason, basis, omitted = replay._driven_frames(base)
+    assert clean and (reason, basis, omitted) == (None, "monotonic", 0)
+    assert clean == measured_frames(base)[0]  # a clean lap is untouched by the option
 
     stopped = _with_rollback(base)
-    assert replay._frames(stopped)[1] == "nonmonotonic_trace"  # the strict rule still rejects
-    frames, reason, basis = replay._driven_frames(stopped)
-    assert reason is None and basis == "as_driven"
-    # The measured samples are fed unaltered: nothing smoothed, dropped or re-timed.
-    fields, rows = stopped["trace"]["fields"], stopped["trace"]["samples"]
-    for name in ("spline", "speed", "eMs", "brake"):
-        index = fields.index(name)
-        assert [f[name] for f in frames] == [row[index] for row in rows[: len(frames)]]
-    assert len(rows) - len(frames) <= 1
+    assert measured_frames(stopped)[1] == "nonmonotonic_trace"  # the strict rule still rejects
+    frames, reason, basis, omitted = replay._driven_frames(stopped)
+    assert reason is None and basis == "as_driven" and omitted >= 6
+    position = [f["spline"] for f in frames]
+    assert position == sorted(position)  # never behind the furthest point reached
+    assert sum(f["speed"] == 0.0 for f in frames) == 6  # the stop itself is kept
+    # Every fed sample is a measured one: nothing smoothed or re-timed, only rollback left out.
+    names = ("spline", "speed", "eMs", "brake")
+    columns = [stopped["trace"]["fields"].index(name) for name in names]
+    rows = [tuple(row[i] for i in columns) for row in stopped["trace"]["samples"]]
+    fed = [tuple(f[name] for name in names) for f in frames]
+    assert set(fed) <= set(rows) and len(rows) - len(fed) - omitted <= 1
 
 
 @pytest.mark.parametrize(
@@ -208,8 +214,7 @@ def test_as_driven_replay_keeps_every_other_check(change, expected):
         rows[stop][column["speed"]] = -3.0
     elif change == "clock":
         rows[middle][column["eMs"]] = rows[middle - 1][column["eMs"]]
-    frames, reason, basis = replay._driven_frames(record)
-    assert (frames, reason, basis) == ([], expected, None)
+    assert replay._driven_frames(record) == ([], expected, None, 0)
 
 
 def _gap(rows, column, start, end) -> float:
@@ -228,8 +233,73 @@ def test_a_session_of_laps_with_stops_is_journaled_not_skipped(laps_dir, tmp_pat
         assert [(n["replayed"], n["trace_basis"]) for n in summary["laps"]] == [
             (True, "as_driven")
         ] * 6
+        assert all(n["rollback_samples_omitted"] >= 6 for n in summary["laps"])
         approaches = assemble_approaches(read_journal(out / summary["journal"]))
         assert any(a["emitted"] for a in approaches)
+
+
+def test_a_rollback_never_commits_a_cue_away_from_its_corner(laps_dir):
+    """The runtime reads any backward step as a start/finish wrap (``_crossed``), so a rollback
+    fed to it would count corners all round the track as reached.
+    """
+    assert _crossed(0.5, 0.4996, 0.9)  # the behaviour the replay must not trigger
+    clean_sessions, eligible, _ = replay.discover_sessions([laps_dir])
+    for path in laps_dir.glob("lap_session-*.json"):
+        path.write_text(json.dumps(_with_rollback(json.loads(path.read_text()))))
+    sessions, _, _ = replay.discover_sessions([laps_dir])
+    reference = replay.choose_reference(sessions[0], eligible)
+
+    def commits(session):
+        events = replay.replay_session(session, reference, journal_path=None)["journal_events"]
+        return [
+            (e["event"], e["lap"], e["corner"], e["spline"])
+            for e in events
+            if e["event"] in {"commit", "emitted"}
+        ]
+
+    expected = commits(clean_sessions[0])
+    assert expected and commits(sessions[0]) == expected
+
+
+def test_a_managed_lap_with_a_stop_stays_ineligible_and_is_named(tmp_path, monkeypatch):
+    """Eligibility is the shared ``analysis`` policy; the replay does not override it."""
+    ledger = tmp_path / "attributions.json"
+    ledger.write_text(json.dumps({"schema_version": 1, "entries": []}), encoding="utf-8")
+    monkeypatch.setenv(ATTRIBUTIONS_ENV, str(ledger))
+    units = {
+        "spline": "normalized",
+        "speed": "km/h",
+        "eMs": "ms",
+        "throttle": "ratio",
+        "brake": "ratio",
+        "steer": "steering_wheel_deg",
+        "gear": "gear",
+        "px": "m",
+        "py": "m",
+        "pz": "m",
+    }
+    base = json.loads(REF_PATH.read_text(encoding="utf-8"))
+    base.update(schema_version=1, source="in_game", session_uuid="managed")
+    base["track"]["layout"] = None
+    laps = tmp_path / "laps"
+    laps.mkdir()
+    for lap_n, record in enumerate((copy.deepcopy(base), _with_rollback(base)), start=1):
+        record["lap_uuid"] = f"managed-{lap_n}"
+        record["lap"].update(lap_n=lap_n, complete=True)
+        record["qualification"] = build_qualification(
+            record,
+            authority="shared",
+            origin="synthetic_contract_test",
+            supported_uses={use: use == "analysis" for use in USES},
+            channels={k: {"unit": v, "basis": "measured"} for k, v in units.items()},
+            evidence=[{"kind": "synthetic_intervention", "sha256": "f" * 64}],
+        )
+        (laps / f"lap_{lap_n}.json").write_text(json.dumps(record))
+    _, eligible, rejected = replay.discover_sessions([laps], min_laps=1)
+    assert [lap.lap_uuid for lap in eligible] == ["managed-1"]
+    assert [(Path(r["path"]).name, r["reason"]) for r in rejected] == [
+        ("lap_2.json", "analysis: nonmonotonic_trace")
+    ]
 
 
 def test_a_journal_that_changes_coaching_is_an_error(laps_dir, monkeypatch):

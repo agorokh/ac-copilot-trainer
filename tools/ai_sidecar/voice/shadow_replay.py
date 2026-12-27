@@ -15,6 +15,7 @@ from __future__ import annotations
 import math
 from collections.abc import Mapping
 from dataclasses import asdict
+from itertools import accumulate
 from typing import Any
 
 from tools.ai_sidecar.coaching_runtime import CoachRuntime, build_coach_runtime
@@ -52,6 +53,8 @@ _MODELED_CLIP_MS = 400.0
 # The shared native channel contract names measured lateral acceleration in G.
 # This optional channel does not inherit the ten canonical channels' qualification.
 _LATERAL_G_UNIT = NATIVE_ACCELERATION_UNIT
+# Largest drop in track position between two samples that a car can roll or spin through.
+MAX_BACKWARD_STEP = 0.01
 _GRIP_ALIASES = ("accG_lat", "lat_g", "latg", "accG", "grip", "grip_used")
 
 
@@ -105,59 +108,96 @@ def _manifest() -> Manifest:
     )
 
 
-def _frames(archive: dict[str, Any]) -> tuple[list[dict[str, float]], str | None, int]:
-    """Validate even legacy archives; never replace bad times with an invented cadence."""
+def _driven_cut(splines: list[float]) -> int:
+    """Prefix length without the samples after the finish line, which belong to the next lap."""
+    cut = len(splines)
+    while cut > 1 and splines[cut - 1] <= 0.01:
+        cut -= 1
+    return cut
+
+
+def measured_frames(
+    archive: dict[str, Any], *, allow_rollback: bool = False
+) -> tuple[list[dict[str, float]], str | None, int, int]:
+    """Validate even legacy archives; never replace bad times with an invented cadence.
+
+    Returns ``(frames, reason, trimmed, rolled_back)``. By default track position must rise on
+    every sample. ``allow_rollback`` also admits a lap in which the car stopped, spun or rolled
+    back: samples behind the furthest point already reached are left out and counted in
+    ``rolled_back``, and coverage and duration are judged on forward progress. A step back
+    larger than ``MAX_BACKWARD_STEP`` still rejects the lap.
+    """
     trace = archive.get("trace")
     if not isinstance(trace, dict):
-        return [], "trace_unavailable", 0
+        return [], "trace_unavailable", 0, 0
     fields, samples = trace.get("fields"), trace.get("samples")
     if not isinstance(fields, list) or not all(isinstance(v, str) for v in fields):
-        return [], "trace_fields_invalid", 0
+        return [], "trace_fields_invalid", 0, 0
     if len(fields) != len(set(fields)):
-        return [], "duplicate_trace_channel", 0
+        return [], "duplicate_trace_channel", 0, 0
     missing = [name for name in _REQUIRED if name not in fields]
     if missing:
-        return [], "missing_measured_channels:" + ",".join(missing), 0
+        return [], "missing_measured_channels:" + ",".join(missing), 0, 0
     if not isinstance(samples, list) or len(samples) < 2:
-        return [], "insufficient_trace_samples", 0
+        return [], "insufficient_trace_samples", 0, 0
     if any(
         not isinstance(row, list) or len(row) != len(fields) or not all(map(_finite, row))
         for row in samples
     ):
-        return [], "nonfinite_or_missing_trace_value", 0
+        return [], "nonfinite_or_missing_trace_value", 0, 0
     frames = [dict(zip(fields, row, strict=True)) for row in samples]
     times, splines = ([frame[key] for frame in frames] for key in ("eMs", "spline"))
     if any(t < 0 for t in times):
-        return [], "negative_elapsed_time", 0
+        return [], "negative_elapsed_time", 0, 0
     if any(a >= b for a, b in zip(times, times[1:], strict=False)):
-        return [], "nonmonotonic_elapsed_time", 0
+        return [], "nonmonotonic_elapsed_time", 0, 0
     cut = finish_wrap_cut(splines, times)
+    if cut is None and allow_rollback:
+        cut = _driven_cut(splines)
     if cut is None:
-        return [], "nonmonotonic_trace", 0
+        return [], "nonmonotonic_trace", 0, 0
     trimmed = len(frames) - cut
     frames = frames[:cut]
     lap = archive.get("lap")
     lap_ms = lap.get("lap_ms") if isinstance(lap, dict) else None
     if not _finite(lap_ms):
-        return [], "invalid_lap_duration", 0
+        return [], "invalid_lap_duration", 0, 0
     if lap.get("is_valid") is not True or lap.get("complete") is False or lap.get("partial"):
-        return [], "lap_validity_or_completion_unproved", 0
+        return [], "lap_validity_or_completion_unproved", 0, 0
+    progress, rolled_back = frames, 0
+    if allow_rollback:
+        steps = zip(splines[:cut], splines[1:cut], strict=False)
+        if any(a - b > MAX_BACKWARD_STEP for a, b in steps):
+            return [], "backward_position_jump", 0, 0
+        if any(f["speed"] < 0 or f["spline"] < 0 for f in frames):
+            return [], "trace_value_out_of_range", 0, 0
+        furthest = list(accumulate(splines[:cut], max))
+        reached = [f for f, far in zip(frames, furthest, strict=True) if f["spline"] >= far]
+        rolled_back = len(frames) - len(reached)
+        progress = [
+            f for i, f in enumerate(reached) if i == 0 or f["spline"] > reached[i - 1]["spline"]
+        ]
     reason = completed_trace_reason(
-        splines[:cut], times[:cut], [f["speed"] for f in frames], lap_ms
+        [f["spline"] for f in progress],
+        [f["eMs"] for f in progress],
+        [f["speed"] for f in progress],
+        lap_ms,
     )
     if reason:
-        return [], reason, 0
+        return [], reason, 0, 0
     if any(b - a > 1000 for a, b in zip(times, times[1:], strict=False)):
-        return [], "trace_time_gap", 0
+        return [], "trace_time_gap", 0, 0
     if any(not 0 <= f[k] <= 1 for f in frames for k in ("brake", "throttle")):
-        return [], "control_value_out_of_range", 0
+        return [], "control_value_out_of_range", 0, 0
+    if rolled_back:
+        frames = reached
     # No wrap/extra lap is synthesized. Optional grip requires its own boundary proof;
     # never let a raw runtime alias bypass that proof by riding through this dictionary.
     for frame in frames:
         frame["lap"] = 1
         for alias in _GRIP_ALIASES:
             frame.pop(alias, None)
-    return frames, None, trimmed
+    return frames, None, trimmed, rolled_back
 
 
 def _lateral_grip(archive: dict[str, Any], frames: list[dict[str, float]]) -> dict[str, Any]:
@@ -592,7 +632,7 @@ def build_shadow_replay(
     if stimulus.get("source") != "in_game" or stimulus.get("import_format") is not None:
         report["no_go_reasons"].append("stimulus:selected_native_source_required")
         return _finish(report)
-    frames, reason, trimmed = _frames(stimulus)
+    frames, reason, trimmed, _ = measured_frames(stimulus)
     if reason:
         report["no_go_reasons"].append("stimulus:" + reason)
         return _finish(report)
@@ -635,7 +675,7 @@ def build_shadow_replay(
     ):
         report["no_go_reasons"].append("reference:not_independent_of_stimulus")
         return _finish(report)
-    _, reason, _ = _frames(reference)
+    _, reason, _, _ = measured_frames(reference)
     if reason:
         report["no_go_reasons"].append("reference:" + reason)
         return _finish(report)
