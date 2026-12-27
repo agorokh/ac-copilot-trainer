@@ -80,8 +80,8 @@ def load_session(events: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
         "laps_replayed": len(replayed),
         "laps_skipped": len(laps) - len(replayed),
         "laps_as_driven": sum(1 for e in replayed if e.get("trace_basis") == "as_driven"),
-        "rollback_samples_omitted": sum(
-            int(_finite(e.get("rollback_samples_omitted")) or 0) for e in replayed
+        "rollback_samples_held": sum(
+            int(_finite(e.get("rollback_samples_held")) or 0) for e in replayed
         ),
         "lap_ms": durations,
         "approaches": assemble_approaches(events),
@@ -126,7 +126,7 @@ def armed_rates(sessions: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
                 "laps_replayed": s["laps_replayed"],
                 "laps_skipped": s["laps_skipped"],
                 "laps_as_driven": s["laps_as_driven"],
-                "rollback_samples_omitted": s["rollback_samples_omitted"],
+                "rollback_samples_held": s["rollback_samples_held"],
                 "coached_laps": coached,
                 "mean_lap_s": statistics.fmean(s["lap_ms"]) / 1000.0 if s["lap_ms"] else None,
                 "armed_approaches": armed,
@@ -152,7 +152,7 @@ def armed_rates(sessions: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
         "pooled": {
             "laps_replayed": laps,
             "laps_as_driven": sum(r["laps_as_driven"] for r in rows),
-            "rollback_samples_omitted": sum(r["rollback_samples_omitted"] for r in rows),
+            "rollback_samples_held": sum(r["rollback_samples_held"] for r in rows),
             "coached_laps": coached,
             "armed_approaches": armed,
             "committed": sum(r["committed"] for r in rows),
@@ -512,8 +512,8 @@ def feasibility_report(
 ASSUMPTIONS = [
     "No effect is estimated. Journals are 'as delivered': every ARMED approach was handled as "
     "the stock coach handles it, so the effect is simulated on top of observed variation.",
-    "On a lap with a stop, spin or rollback the replay leaves out samples recorded behind the "
-    "furthest point reached. The live coach receives them, so on those laps the replayed cues can "
+    "While a car is behind the furthest point it has reached, the replay holds its track position "
+    "there. The live coach receives the falling position, so on those laps the replayed cues can "
     "differ from live ones. The report counts the laps and samples affected.",
     "Unit of randomization is one usable ARMED approach: the runtime emitted a cue and the "
     "following pass has a measured targeted-error magnitude. Assignment is independent "
@@ -556,7 +556,7 @@ def render_markdown(report: Mapping[str, Any]) -> str:
         f"- Sessions replayed: {report['sessions_replayed']}; combos: {report['combos']}",
         f"- Laps replayed: {pooled['laps_replayed']} ({pooled['coached_laps']} after assess laps); "
         f"with a stop, spin or rollback: {pooled['laps_as_driven']} "
-        f"({pooled['rollback_samples_omitted']} rollback samples left out)",
+        f"({pooled['rollback_samples_held']} rollback samples)",
         f"- ARMED approaches: {pooled['armed_approaches']} "
         f"({num(pooled['armed_per_lap'])} per lap, "
         f"{num(pooled['armed_per_coached_lap'])} per coached lap); "

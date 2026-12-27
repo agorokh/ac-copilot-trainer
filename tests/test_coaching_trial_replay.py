@@ -13,6 +13,7 @@ from tools.ai_sidecar import coaching_trial_replay as replay
 from tools.ai_sidecar.coaching_runtime import CoachRuntime, _crossed, build_coach_runtime
 from tools.ai_sidecar.coaching_trial import assemble_approaches, read_journal
 from tools.ai_sidecar.lap_dynamics import lap_trace_from_archive
+from tools.ai_sidecar.track_reference import sustained_brake_onsets
 from tools.ai_sidecar.voice.shadow_replay import measured_frames
 from tools.coaching_lake.coaching_effect import feasibility_report
 from tools.lap_qualification import ATTRIBUTIONS_ENV, USES, build_qualification
@@ -148,23 +149,22 @@ def _with_rollback(record: dict, *, step: float = 0.0004, count: int = 6) -> dic
 
 def test_a_lap_with_a_stop_and_a_rollback_is_replayed_as_driven():
     base = json.loads(REF_PATH.read_text(encoding="utf-8"))
-    clean, reason, basis, omitted = replay._driven_frames(base)
-    assert clean and (reason, basis, omitted) == (None, "monotonic", 0)
+    clean, reason, basis, held = replay._driven_frames(base)
+    assert clean and (reason, basis, held) == (None, "monotonic", 0)
     assert clean == measured_frames(base)[0]  # a clean lap is untouched by the option
 
     stopped = _with_rollback(base)
     assert measured_frames(stopped)[1] == "nonmonotonic_trace"  # the strict rule still rejects
-    frames, reason, basis, omitted = replay._driven_frames(stopped)
-    assert reason is None and basis == "as_driven" and omitted >= 6
-    position = [f["spline"] for f in frames]
-    assert position == sorted(position)  # never behind the furthest point reached
-    assert sum(f["speed"] == 0.0 for f in frames) == 6  # the stop itself is kept
-    # Every fed sample is a measured one: nothing smoothed or re-timed, only rollback left out.
-    names = ("spline", "speed", "eMs", "brake")
-    columns = [stopped["trace"]["fields"].index(name) for name in names]
-    rows = [tuple(row[i] for i in columns) for row in stopped["trace"]["samples"]]
-    fed = [tuple(f[name] for name in names) for f in frames]
-    assert set(fed) <= set(rows) and len(rows) - len(fed) - omitted <= 1
+    frames, reason, basis, held = replay._driven_frames(stopped)
+    assert reason is None and basis == "as_driven" and held >= 6
+    fields, rows = stopped["trace"]["fields"], stopped["trace"]["samples"][: len(frames)]
+    assert len(stopped["trace"]["samples"]) - len(frames) <= 1
+    # Track position is held at the furthest point reached; everything else is as measured, so
+    # how slow a spin got and what the driver did with the pedals are not hidden.
+    measured = [row[fields.index("spline")] for row in rows]
+    assert [f["spline"] for f in frames] == [max(measured[: i + 1]) for i in range(len(rows))]
+    for name in ("speed", "eMs", "brake", "throttle", "steer"):
+        assert [f[name] for f in frames] == [row[fields.index(name)] for row in rows]
 
 
 @pytest.mark.parametrize(
@@ -234,7 +234,7 @@ def test_a_session_of_laps_with_stops_is_journaled_not_skipped(laps_dir, tmp_pat
         assert [(n["replayed"], n["trace_basis"]) for n in summary["laps"]] == [
             (True, "as_driven")
         ] * 6
-        assert all(n["rollback_samples_omitted"] >= 6 for n in summary["laps"])
+        assert all(n["rollback_samples_held"] >= 6 for n in summary["laps"])
         approaches = assemble_approaches(read_journal(out / summary["journal"]))
         assert any(a["emitted"] for a in approaches)
 
@@ -273,8 +273,8 @@ def test_a_stop_in_the_last_samples_counts_towards_the_lap_time():
         rows.append(held)
     record["trace"]["samples"] = rows
     record["lap"]["lap_ms"] = rows[-1][time_i] - rows[0][time_i]
-    frames, reason, basis, omitted = replay._driven_frames(record)
-    assert (len(frames), reason, basis, omitted) == (len(rows), None, "as_driven", 0)
+    frames, reason, basis, held = replay._driven_frames(record)
+    assert (len(frames), reason, basis, held) == (len(rows), None, "as_driven", 0)
 
 
 def test_rollback_samples_do_not_reach_brake_calibration(laps_dir, monkeypatch):
@@ -296,9 +296,33 @@ def test_rollback_samples_do_not_reach_brake_calibration(laps_dir, monkeypatch):
     raw = lap_trace_from_archive(rolled)
     assert list(raw.spline) != sorted(raw.spline)
     position = list(learned[2].spline)
-    assert position == sorted(position) and len(position) < len(raw.spline)
+    assert position == sorted(position)
     # A clean lap is still calibrated from its archive, exactly as the live server does it.
     assert learned[0] == lap_trace_from_archive(sessions[0].laps[0].record)
+
+
+@pytest.mark.parametrize(
+    ("pressed", "onsets"),
+    [
+        (lambda i: i in (0, 13, 14), 0),  # one sample, released while rolling back, then two
+        (lambda i: 7 <= i <= 16, 0),  # pressed while rolling back, held into the drive away
+        (lambda i: -3 <= i <= 16, 1),  # pressed on the way in and held throughout
+        (lambda i: 7 <= i <= 10 or 14 <= i <= 18, 1),  # released, then a new application
+    ],
+)
+def test_calibration_neither_joins_nor_learns_brake_applications_from_a_rollback(pressed, onsets):
+    record = _with_rollback(json.loads(REF_PATH.read_text(encoding="utf-8")))
+    fields, rows = record["trace"]["fields"], record["trace"]["samples"]
+    spline_i, brake_i = fields.index("spline"), fields.index("brake")
+    # The stop is samples 1-6 after this one and the rollback samples 7-12.
+    start = next(i for i, row in enumerate(rows) if row[spline_i] > 0.5)
+    assert rows[start + 13][spline_i] > rows[start][spline_i]  # driving on again
+    for offset in range(-30, 31):
+        rows[start + offset][brake_i] = 1.0 if pressed(offset) else 0.0
+    frames, _, basis, _ = replay._driven_frames(record)
+    trace = replay._calibration_trace(record, frames, basis)
+    window = (rows[start - 30][spline_i], rows[start + 30][spline_i])
+    assert len(sustained_brake_onsets(trace, *window)) == onsets
 
 
 def test_a_managed_lap_with_a_stop_stays_ineligible_and_is_named(tmp_path, monkeypatch):

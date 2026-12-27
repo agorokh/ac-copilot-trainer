@@ -123,9 +123,10 @@ def measured_frames(
 
     Returns ``(frames, reason, trimmed, rolled_back)``. By default track position must rise on
     every sample. ``allow_rollback`` also admits a lap in which the car stopped, spun or rolled
-    back: samples behind the furthest point already reached are left out and counted in
-    ``rolled_back``. Coverage is judged on forward progress and duration on the whole recording.
-    A step back larger than ``MAX_BACKWARD_STEP`` still rejects the lap.
+    back. A sample recorded behind the furthest point already reached keeps every measured value
+    except track position, which is held at that point; ``rolled_back`` counts those samples.
+    Coverage is judged on forward progress and duration on the whole recording. A step back
+    larger than ``MAX_BACKWARD_STEP`` still rejects the lap.
     """
     trace = archive.get("trace")
     if not isinstance(trace, dict):
@@ -171,11 +172,11 @@ def measured_frames(
             return [], "backward_position_jump", 0, 0
         if any(f["speed"] < 0 or f["spline"] < 0 for f in frames):
             return [], "trace_value_out_of_range", 0, 0
-        furthest = list(accumulate(splines[:cut], max))
-        reached = [f for f, far in zip(frames, furthest, strict=True) if f["spline"] >= far]
-        rolled_back = len(frames) - len(reached)
+        for frame, far in zip(frames, accumulate(splines[:cut], max), strict=True):
+            rolled_back += frame["spline"] < far
+            frame["spline"] = far
         progress = [
-            f for i, f in enumerate(reached) if i == 0 or f["spline"] > reached[i - 1]["spline"]
+            f for i, f in enumerate(frames) if i == 0 or f["spline"] > frames[i - 1]["spline"]
         ]
     # A stop in the last samples makes no progress but is still part of the lap's duration.
     clock = [f["eMs"] for f in progress[:-1]] + [frames[-1]["eMs"]]
@@ -191,8 +192,6 @@ def measured_frames(
         return [], "trace_time_gap", 0, 0
     if any(not 0 <= f[k] <= 1 for f in frames for k in ("brake", "throttle")):
         return [], "control_value_out_of_range", 0, 0
-    if rolled_back:
-        frames = reached
     # No wrap/extra lap is synthesized. Optional grip requires its own boundary proof;
     # never let a raw runtime alias bypass that proof by riding through this dictionary.
     for frame in frames:
